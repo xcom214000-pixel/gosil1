@@ -3,803 +3,1133 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>고실 커뮤니티 & 고구마 클리커</title>
-  <!-- Tailwind CSS -->
+  <title>고실 게시판 & 고구마 클리커</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Google Fonts: Noto Sans KR & Jua -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Jua&family=Noto+Sans+KR:wght@400;500;600;700;900&display=swap" rel="stylesheet" />
-  <!-- Font Awesome -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import {
+      getFirestore, collection, doc, setDoc, getDoc, addDoc, updateDoc, deleteDoc,
+      onSnapshot, query, orderBy, serverTimestamp, increment
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['"Noto Sans KR"', 'sans-serif'],
-            jua: ['"Jua"', 'sans-serif'],
-          },
-          colors: {
-            goguma: {
-              50: '#fdf4f9',
-              100: '#fbe8f3',
-              200: '#f8d2e8',
-              300: '#f2add4',
-              400: '#e87bb6',
-              500: '#d94e97',
-              600: '#be3177',
-              700: '#9e235e',
-              800: '#831f4f',
-              900: '#6e1e44',
-            },
-            baked: {
-              100: '#fef9c3',
-              300: '#fde047',
-              400: '#facc15',
-              500: '#eab308',
-              600: '#ca8a04',
-            }
+    // =========================================================================
+    // [방법 B: 친구들과 실시간 데이터 공유를 원할 때 아래 설정값을 본인 것으로 교체하세요]
+    // 비워두거나 기본값 상태면 자동으로 이 기기 전용 로컬 모드로 안전하게 작동합니다.
+    // =========================================================================
+    const firebaseConfig = {
+      apiKey: "YOUR_API_KEY",
+      authDomain: "YOUR_PROJECT.firebaseapp.com",
+      projectId: "YOUR_PROJECT_ID",
+      storageBucket: "YOUR_PROJECT.appspot.com",
+      messagingSenderId: "YOUR_SENDER_ID",
+      appId: "YOUR_APP_ID"
+    };
+
+    const isFirebaseConfigured =
+      firebaseConfig.apiKey &&
+      !firebaseConfig.apiKey.startsWith("YOUR_") &&
+      firebaseConfig.projectId &&
+      !firebaseConfig.projectId.startsWith("YOUR_");
+
+    let db = null;
+    if (isFirebaseConfigured) {
+      try {
+        const app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+      } catch (e) {
+        console.warn("Firebase 초기화 실패 - 로컬 모드로 전환:", e);
+        db = null;
+      }
+    }
+
+    // 전역 상태
+    const STATE = {
+      currentUser: null,
+      selectedGrade: "",
+      avatarBase64: "",
+      activeTab: "board", // board | game
+      isAdmin: false,
+      adminPassword: localStorage.getItem("gosil_admin_pw") || "1412",
+      posts: [],
+      users: {},
+      notices: [],
+      bannedIds: []
+    };
+
+    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+    const POST_COLORS = [
+      { name: "기본 흰색", bg: "#ffffff", border: "#e5e7eb" },
+      { name: "노랑 메모", bg: "#fef9c3", border: "#fde047" },
+      { name: "하늘 파랑", bg: "#e0f2fe", border: "#7dd3fc" },
+      { name: "연두 민트", bg: "#dcfce7", border: "#86efac" },
+      { name: "분홍 벚꽃", bg: "#fce7f3", border: "#f9a8d4" },
+      { name: "보라 라벤더", bg: "#f3e8ff", border: "#d8b4fe" }
+    ];
+
+    // 유틸: 기기 고유 ID
+    function getDeviceId() {
+      let id = localStorage.getItem("gosil_device_id");
+      if (!id) {
+        id = "user_" + Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
+        localStorage.setItem("gosil_device_id", id);
+      }
+      return id;
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatTime(ts) {
+      if (!ts) return "방금 전";
+      const d = ts.toDate ? ts.toDate() : new Date(ts);
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const min = String(d.getMinutes()).padStart(2, "0");
+      return `${mm}/${dd} ${hh}:${min}`;
+    }
+
+    function getDefaultAvatar(name) {
+      const char = (name || "고").trim().charAt(0);
+      return `data:image/svg+xml;utf8,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">
+          <rect width="100%" height="100%" fill="#f97316"/>
+          <text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="white" font-size="36" font-family="sans-serif" font-weight="bold">${char}</text>
+        </svg>`
+      )}`;
+    }
+
+    // 이미지 리사이즈 (프로필 사진용)
+    function resizeImage(file, maxSize = 140) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement("canvas");
+            const scale = Math.min(maxSize / img.width, maxSize / img.height, 1);
+            canvas.width = img.width * scale;
+            canvas.height = img.height * scale;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL("image/jpeg", 0.8));
+          };
+          img.src = e.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // 로컬 저장소 백업/로드
+    function loadLocalData() {
+      STATE.posts = JSON.parse(localStorage.getItem("gosil_posts") || "[]");
+      STATE.users = JSON.parse(localStorage.getItem("gosil_users") || "{}");
+      STATE.notices = JSON.parse(localStorage.getItem("gosil_notices") || "[]");
+      STATE.bannedIds = JSON.parse(localStorage.getItem("gosil_banned") || "[]");
+    }
+
+    function saveLocalData() {
+      localStorage.setItem("gosil_posts", JSON.stringify(STATE.posts));
+      localStorage.setItem("gosil_users", JSON.stringify(STATE.users));
+      localStorage.setItem("gosil_notices", JSON.stringify(STATE.notices));
+      localStorage.setItem("gosil_banned", JSON.stringify(STATE.bannedIds));
+    }
+
+    // 화면 초기화: 무조건 저장된 프로필 유무 확인 후 없으면 환영 모달 강제 표시
+    async function initApp() {
+      const modeBadge = document.getElementById("syncModeBadge");
+      if (db) {
+        modeBadge.textContent = "🟢 실시간 공유 연결됨";
+        modeBadge.className = "text-xs px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 font-semibold";
+        setupRealtimeListeners();
+      } else {
+        modeBadge.textContent = "🟡 로컬 단독 모드 (Firebase 미연결)";
+        modeBadge.className = "text-xs px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 font-semibold";
+        loadLocalData();
+      }
+
+      const savedProfileRaw = localStorage.getItem("gosil_my_profile");
+      if (savedProfileRaw) {
+        try {
+          const parsed = JSON.parse(savedProfileRaw);
+          if (parsed && parsed.grade && parsed.nickname) {
+            STATE.currentUser = parsed;
+            await syncUserPresence(true);
+            hideWelcomeModal();
+            renderAll();
+            startHeartbeat();
+            return;
           }
+        } catch (e) {
+          localStorage.removeItem("gosil_my_profile");
+        }
+      }
+
+      // 프로필이 없으면 게스트로 들어가지 않고 무조건 환영 화면 표시
+      showWelcomeModal();
+      renderAll();
+    }
+
+    function showWelcomeModal() {
+      document.getElementById("welcomeOverlay").classList.remove("hidden");
+      document.getElementById("appMain").classList.add("blur-sm", "pointer-events-none");
+    }
+
+    function hideWelcomeModal() {
+      document.getElementById("welcomeOverlay").classList.add("hidden");
+      document.getElementById("appMain").classList.remove("blur-sm", "pointer-events-none");
+    }
+
+    // 실시간 리스너 (Firebase 연결 시)
+    function setupRealtimeListeners() {
+      onSnapshot(query(collection(db, "posts"), orderBy("createdAt", "desc")), (snap) => {
+        STATE.posts = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderAll();
+      });
+
+      onSnapshot(collection(db, "users"), (snap) => {
+        const map = {};
+        snap.docs.forEach((d) => {
+          map[d.id] = { id: d.id, ...d.data() };
+        });
+        STATE.users = map;
+        if (STATE.currentUser && map[STATE.currentUser.id]) {
+          if (map[STATE.currentUser.id].banned) {
+            alert("관리자에 의해 이용이 제한된 계정입니다.");
+            localStorage.removeItem("gosil_my_profile");
+            location.reload();
+          }
+        }
+        renderAll();
+      });
+
+      onSnapshot(query(collection(db, "notices"), orderBy("createdAt", "desc")), (snap) => {
+        STATE.notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderNotices();
+      });
+
+      getDoc(doc(db, "config", "admin")).then((snap) => {
+        if (snap.exists() && snap.data().password) {
+          STATE.adminPassword = snap.data().password;
+          localStorage.setItem("gosil_admin_pw", STATE.adminPassword);
+        }
+      });
+    }
+
+    // 접속 상태(온라인) 동기화
+    async function syncUserPresence(isOnline = true) {
+      if (!STATE.currentUser) return;
+      const u = STATE.currentUser;
+      const userRecord = {
+        id: u.id,
+        grade: u.grade,
+        nickname: u.nickname,
+        displayName: `${u.grade} ${u.nickname}`,
+        avatar: u.avatar || getDefaultAvatar(u.nickname),
+        clicks: u.clicks || 0,
+        lastRenamedAt: u.lastRenamedAt || Date.now(),
+        online: isOnline,
+        lastSeen: Date.now()
+      };
+
+      if (db) {
+        await setDoc(doc(db, "users", u.id), userRecord, { merge: true });
+      } else {
+        STATE.users[u.id] = { ...(STATE.users[u.id] || {}), ...userRecord };
+        saveLocalData();
+      }
+    }
+
+    function startHeartbeat() {
+      setInterval(() => {
+        if (STATE.currentUser) syncUserPresence(true);
+      }, 25000);
+      window.addEventListener("beforeunload", () => {
+        if (STATE.currentUser && !db) {
+          STATE.users[STATE.currentUser.id].online = false;
+          saveLocalData();
+        }
+      });
+    }
+
+    // 환영 화면: 학년 버튼 클릭
+    window.selectWelcomeGrade = function (grade, btn) {
+      STATE.selectedGrade = grade;
+      document.querySelectorAll(".grade-btn").forEach((b) => {
+        b.classList.remove("bg-amber-500", "text-white", "border-amber-500", "ring-2", "ring-amber-300");
+        b.classList.add("bg-white", "text-gray-700", "border-gray-300");
+      });
+      btn.classList.remove("bg-white", "text-gray-700", "border-gray-300");
+      btn.classList.add("bg-amber-500", "text-white", "border-amber-500", "ring-2", "ring-amber-300");
+    };
+
+    // 환영 화면: 프로필 사진 선택
+    window.handleWelcomeAvatar = async function (input) {
+      if (input.files && input.files[0]) {
+        STATE.avatarBase64 = await resizeImage(input.files[0]);
+        const preview = document.getElementById("welcomeAvatarPreview");
+        preview.src = STATE.avatarBase64;
+        preview.classList.remove("hidden");
+      }
+    };
+
+    // 환영 화면: 입장하기
+    window.enterSite = async function () {
+      const nickInput = document.getElementById("welcomeNickname");
+      const nickname = nickInput.value.trim();
+
+      if (!STATE.selectedGrade) {
+        alert("학년을 먼저 클릭해서 선택해 주세요!");
+        return;
+      }
+      if (!nickname) {
+        alert("닉네임을 입력해 주세요! (본명 X)");
+        nickInput.focus();
+        return;
+      }
+      if (nickname.length > 12) {
+        alert("닉네임은 12자 이내로 입력해 주세요.");
+        return;
+      }
+
+      const id = getDeviceId();
+      const userObj = {
+        id,
+        grade: STATE.selectedGrade,
+        nickname,
+        avatar: STATE.avatarBase64 || getDefaultAvatar(nickname),
+        clicks: 0,
+        lastRenamedAt: Date.now()
+      };
+
+      STATE.currentUser = userObj;
+      localStorage.setItem("gosil_my_profile", JSON.stringify(userObj));
+      await syncUserPresence(true);
+      hideWelcomeModal();
+      renderAll();
+      startHeartbeat();
+    };
+
+    // 탭 전환 (게시판 <-> 고구마 클리커)
+    window.switchTab = function (tab) {
+      STATE.activeTab = tab;
+      const boardSec = document.getElementById("boardSection");
+      const gameSec = document.getElementById("gameSection");
+      const tabBoardBtn = document.getElementById("tabBoardBtn");
+      const tabGameBtn = document.getElementById("tabGameBtn");
+
+      if (tab === "board") {
+        boardSec.classList.remove("hidden");
+        gameSec.classList.add("hidden");
+        tabBoardBtn.className = "px-4 py-2 rounded-xl font-bold bg-amber-500 text-white shadow";
+        tabGameBtn.className = "px-4 py-2 rounded-xl font-bold bg-gray-100 text-gray-700 hover:bg-gray-200";
+      } else {
+        boardSec.classList.add("hidden");
+        gameSec.classList.remove("hidden");
+        tabGameBtn.className = "px-4 py-2 rounded-xl font-bold bg-amber-500 text-white shadow";
+        tabBoardBtn.className = "px-4 py-2 rounded-xl font-bold bg-gray-100 text-gray-700 hover:bg-gray-200";
+      }
+      renderAll();
+    };
+
+    // 게시글 작성
+    window.createPost = async function () {
+      if (!STATE.currentUser) return showWelcomeModal();
+      const titleEl = document.getElementById("postTitleInput");
+      const contentEl = document.getElementById("postContentInput");
+      const title = titleEl.value.trim();
+      const content = contentEl.value.trim();
+
+      if (!title || !content) {
+        alert("제목과 내용을 모두 입력해 주세요.");
+        return;
+      }
+
+      const newPost = {
+        authorId: STATE.currentUser.id,
+        authorGrade: STATE.currentUser.grade,
+        authorNickname: STATE.currentUser.nickname,
+        authorAvatar: STATE.currentUser.avatar,
+        title,
+        content,
+        likes: 0,
+        likedBy: [],
+        comments: [],
+        bgColor: "#ffffff",
+        borderColor: "#e5e7eb",
+        createdAt: Date.now()
+      };
+
+      if (db) {
+        await addDoc(collection(db, "posts"), { ...newPost, createdAt: serverTimestamp() });
+      } else {
+        newPost.id = "post_" + Date.now();
+        STATE.posts.unshift(newPost);
+        saveLocalData();
+        renderAll();
+      }
+
+      titleEl.value = "";
+      contentEl.value = "";
+    };
+
+    // 좋아요(하트) 토글
+    window.toggleLike = async function (postId) {
+      if (!STATE.currentUser) return showWelcomeModal();
+      const post = STATE.posts.find((p) => p.id === postId);
+      if (!post) return;
+
+      const uid = STATE.currentUser.id;
+      const likedBy = Array.isArray(post.likedBy) ? [...post.likedBy] : [];
+      const idx = likedBy.indexOf(uid);
+
+      if (idx >= 0) {
+        likedBy.splice(idx, 1);
+      } else {
+        likedBy.push(uid);
+      }
+      const likes = likedBy.length;
+
+      if (db) {
+        await updateDoc(doc(db, "posts", postId), { likedBy, likes });
+      } else {
+        post.likedBy = likedBy;
+        post.likes = likes;
+        saveLocalData();
+        renderAll();
+      }
+    };
+
+    // 댓글 작성
+    window.addComment = async function (postId) {
+      if (!STATE.currentUser) return showWelcomeModal();
+      const input = document.getElementById(`commentInput_${postId}`);
+      const text = input.value.trim();
+      if (!text) return;
+
+      const post = STATE.posts.find((p) => p.id === postId);
+      if (!post) return;
+
+      const commentObj = {
+        id: "cmt_" + Date.now(),
+        authorId: STATE.currentUser.id,
+        authorName: `${STATE.currentUser.grade} ${STATE.currentUser.nickname}`,
+        authorAvatar: STATE.currentUser.avatar,
+        text,
+        createdAt: Date.now()
+      };
+
+      const nextComments = [...(post.comments || []), commentObj];
+      if (db) {
+        await updateDoc(doc(db, "posts", postId), { comments: nextComments });
+      } else {
+        post.comments = nextComments;
+        saveLocalData();
+        renderAll();
+      }
+      input.value = "";
+    };
+
+    // 관리자: 게시물 삭제
+    window.adminDeletePost = async function (postId) {
+      if (!STATE.isAdmin) return;
+      if (!confirm("이 게시물을 삭제할까요?")) return;
+      if (db) {
+        await deleteDoc(doc(db, "posts", postId));
+      } else {
+        STATE.posts = STATE.posts.filter((p) => p.id !== postId);
+        saveLocalData();
+        renderAll();
+      }
+    };
+
+    // 관리자: 게시물 색상 변경
+    window.adminChangePostColor = async function (postId, bg, border) {
+      if (!STATE.isAdmin) return;
+      if (db) {
+        await updateDoc(doc(db, "posts", postId), { bgColor: bg, borderColor: border });
+      } else {
+        const post = STATE.posts.find((p) => p.id === postId);
+        if (post) {
+          post.bgColor = bg;
+          post.borderColor = border;
+          saveLocalData();
+          renderAll();
         }
       }
     };
-  </script>
 
-  <style>
-    body {
-      background: linear-gradient(135deg, #fffbeb 0%, #fdf2f8 50%, #f5f3ff 100%);
-      min-height: 100vh;
-    }
-    .font-title {
-      font-family: 'Jua', sans-serif;
-    }
-    @keyframes floatUp {
-      0% {
-        opacity: 1;
-        transform: translateY(0) scale(1);
+    // 고구마 클리커 클릭
+    window.clickSweetPotato = async function () {
+      if (!STATE.currentUser) return showWelcomeModal();
+      STATE.currentUser.clicks = (STATE.currentUser.clicks || 0) + 1;
+      localStorage.setItem("gosil_my_profile", JSON.stringify(STATE.currentUser));
+
+      // 애니메이션 효과
+      const potato = document.getElementById("sweetPotatoCharacter");
+      potato.classList.add("scale-90");
+      setTimeout(() => potato.classList.remove("scale-90"), 90);
+
+      const floatEl = document.createElement("div");
+      floatEl.textContent = "+1 🍠";
+      floatEl.className = "absolute text-amber-300 font-extrabold text-xl pointer-events-none animate-bounce";
+      floatEl.style.left = (40 + Math.random() * 20) + "%";
+      floatEl.style.top = "35%";
+      document.getElementById("potatoRoom").appendChild(floatEl);
+      setTimeout(() => floatEl.remove(), 650);
+
+      document.getElementById("myPotatoCount").textContent = STATE.currentUser.clicks.toLocaleString();
+
+      if (db) {
+        await updateDoc(doc(db, "users", STATE.currentUser.id), {
+          clicks: increment(1),
+          lastSeen: Date.now(),
+          online: true
+        });
+      } else {
+        if (!STATE.users[STATE.currentUser.id]) await syncUserPresence(true);
+        STATE.users[STATE.currentUser.id].clicks = STATE.currentUser.clicks;
+        saveLocalData();
+        renderPotatoRanking();
       }
-      100% {
-        opacity: 0;
-        transform: translateY(-75px) scale(1.35);
+    };
+
+    // 프로필 설정 모달 열기
+    window.openProfileModal = function () {
+      if (!STATE.currentUser) return showWelcomeModal();
+      const u = STATE.currentUser;
+      document.getElementById("profileGradeSelect").value = u.grade;
+      document.getElementById("profileNicknameInput").value = u.nickname;
+      document.getElementById("profileModalAvatar").src = u.avatar;
+
+      const elapsed = Date.now() - (u.lastRenamedAt || 0);
+      const remainDays = Math.ceil((THIRTY_DAYS_MS - elapsed) / (24 * 60 * 60 * 1000));
+      const lockNotice = document.getElementById("renameLockNotice");
+
+      if (elapsed < THIRTY_DAYS_MS) {
+        lockNotice.textContent = `⏳ 학년·닉네임은 30일에 한 번만 변경할 수 있습니다. (${remainDays}일 후 변경 가능 / 사진은 언제든 변경 가능)`;
+        document.getElementById("profileGradeSelect").disabled = true;
+        document.getElementById("profileNicknameInput").disabled = true;
+      } else {
+        lockNotice.textContent = "✅ 지금 학년과 닉네임을 변경할 수 있습니다. (변경 후 30일간 잠금)";
+        document.getElementById("profileGradeSelect").disabled = false;
+        document.getElementById("profileNicknameInput").disabled = false;
       }
-    }
-    .float-plus {
-      animation: floatUp 0.85s ease-out forwards;
-      pointer-events: none;
-    }
-    @keyframes breathe {
-      0%, 100% {
-        transform: scaleY(1) scaleX(1) translateY(0px);
+      document.getElementById("profileModal").classList.remove("hidden");
+    };
+
+    window.closeProfileModal = function () {
+      document.getElementById("profileModal").classList.add("hidden");
+    };
+
+    window.handleProfilePhotoUpdate = async function (input) {
+      if (input.files && input.files[0]) {
+        const b64 = await resizeImage(input.files[0]);
+        STATE.currentUser.avatar = b64;
+        document.getElementById("profileModalAvatar").src = b64;
+        localStorage.setItem("gosil_my_profile", JSON.stringify(STATE.currentUser));
+        await syncUserPresence(true);
+        renderAll();
       }
-      50% {
-        transform: scaleY(1.04) scaleX(0.98) translateY(-2px);
+    };
+
+    window.saveProfileChanges = async function () {
+      const u = STATE.currentUser;
+      const elapsed = Date.now() - (u.lastRenamedAt || 0);
+      const newGrade = document.getElementById("profileGradeSelect").value;
+      const newNick = document.getElementById("profileNicknameInput").value.trim();
+
+      if (elapsed >= THIRTY_DAYS_MS && (newGrade !== u.grade || newNick !== u.nickname)) {
+        if (!newNick) {
+          alert("닉네임을 입력해 주세요.");
+          return;
+        }
+        u.grade = newGrade;
+        u.nickname = newNick;
+        u.lastRenamedAt = Date.now();
       }
-    }
-    .goguma-idle {
-      animation: breathe 2.6s ease-in-out infinite;
-      transform-origin: bottom center;
-    }
-    @keyframes squish {
-      0% { transform: scale(1, 1); }
-      35% { transform: scale(1.16, 0.84) translateY(6px); }
-      70% { transform: scale(0.93, 1.08) translateY(-4px); }
-      100% { transform: scale(1, 1); }
-    }
-    .goguma-squish {
-      animation: squish 0.28s ease-out;
-    }
-    @keyframes zzzFloat {
-      0% { opacity: 0; transform: translate(0, 0) scale(0.7); }
-      50% { opacity: 1; }
-      100% { opacity: 0; transform: translate(16px, -24px) scale(1.2); }
-    }
-    .zzz-1 { animation: zzzFloat 2.8s infinite; }
-    .zzz-2 { animation: zzzFloat 2.8s infinite 0.9s; }
-    .zzz-3 { animation: zzzFloat 2.8s infinite 1.8s; }
 
-    /* 스크롤바 커스텀 */
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: #e87bb6;
-      border-radius: 9999px;
-    }
-    ::-webkit-scrollbar-track {
-      background: rgba(255,255,255,0.4);
-    }
-  </style>
-</head>
-<body class="text-slate-800 antialiased selection:bg-goguma-200 selection:text-goguma-900">
+      localStorage.setItem("gosil_my_profile", JSON.stringify(u));
+      await syncUserPresence(true);
+      closeProfileModal();
+      renderAll();
+      alert("프로필이 저장되었습니다.");
+    };
 
-  <!-- 토스트 알림 컨테이너 -->
-  <div id="toast-container" class="fixed top-4 right-4 z-[100] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+    // 접속자 목록 모달
+    window.openUsersModal = function () {
+      renderUsersList();
+      document.getElementById("usersModal").classList.remove("hidden");
+    };
+    window.closeUsersModal = function () {
+      document.getElementById("usersModal").classList.add("hidden");
+    };
 
-  <!-- 차단(밴) 안내 화면 -->
-  <div id="banned-screen" class="hidden fixed inset-0 z-[95] bg-slate-900/95 text-white flex flex-col items-center justify-center p-6 text-center">
-    <div class="text-6xl mb-4">🚫</div>
-    <h2 class="text-2xl sm:text-3xl font-title mb-2">관리자에 의해 이용이 제한되었습니다</h2>
-    <p class="text-slate-300 max-w-md text-sm sm:text-base">고실 커뮤니티 운영 규칙 위반으로 접속이 차단되었습니다. 문의가 필요하면 관리자에게 연락해 주세요.</p>
-  </div>
+    // 관리자 모달
+    window.openAdminModal = function () {
+      document.getElementById("adminModal").classList.remove("hidden");
+      if (STATE.isAdmin) {
+        document.getElementById("adminLoginBox").classList.add("hidden");
+        document.getElementById("adminPanelBox").classList.remove("hidden");
+        renderAdminUserList();
+      } else {
+        document.getElementById("adminLoginBox").classList.remove("hidden");
+        document.getElementById("adminPanelBox").classList.add("hidden");
+      }
+    };
+    window.closeAdminModal = function () {
+      document.getElementById("adminModal").classList.add("hidden");
+    };
 
-  <!-- 1. 최초 입장 환영 모달 (닉네임 생성) -->
-  <div id="welcome-modal" class="hidden fixed inset-0 z-[80] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-    <div class="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 sm:p-8 border-4 border-goguma-300 relative my-auto">
-      <div class="text-center mb-5">
-        <div class="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-br from-goguma-500 to-amber-400 text-3xl shadow-md mb-3">
-          🍠
+    window.verifyAdmin = function () {
+      const pw = document.getElementById("adminPwInput").value;
+      if (pw === STATE.adminPassword) {
+        STATE.isAdmin = true;
+        document.getElementById("adminPwInput").value = "";
+        document.getElementById("adminLoginBox").classList.add("hidden");
+        document.getElementById("adminPanelBox").classList.remove("hidden");
+        renderAdminUserList();
+        renderAll();
+      } else {
+        alert("비밀번호가 일치하지 않습니다.");
+      }
+    };
+
+    window.changeAdminPassword = async function () {
+      const nextPw = document.getElementById("newAdminPwInput").value.trim();
+      if (nextPw.length < 4) {
+        alert("새 비밀번호는 4자리 이상 입력해 주세요.");
+        return;
+      }
+      STATE.adminPassword = nextPw;
+      localStorage.setItem("gosil_admin_pw", nextPw);
+      if (db) {
+        await setDoc(doc(db, "config", "admin"), { password: nextPw }, { merge: true });
+      }
+      document.getElementById("newAdminPwInput").value = "";
+      alert("관리자 비밀번호가 변경되었습니다!");
+    };
+
+    window.createAdminNotice = async function () {
+      if (!STATE.isAdmin) return;
+      const input = document.getElementById("noticeInput");
+      const text = input.value.trim();
+      if (!text) return;
+
+      if (db) {
+        await addDoc(collection(db, "notices"), { text, createdAt: serverTimestamp() });
+      } else {
+        STATE.notices.unshift({ id: "nt_" + Date.now(), text, createdAt: Date.now() });
+        saveLocalData();
+        renderNotices();
+      }
+      input.value = "";
+    };
+
+    window.deleteNotice = async function (id) {
+      if (!STATE.isAdmin) return;
+      if (db) {
+        await deleteDoc(doc(db, "notices", id));
+      } else {
+        STATE.notices = STATE.notices.filter((n) => n.id !== id);
+        saveLocalData();
+        renderNotices();
+      }
+    };
+
+    window.toggleBanUser = async function (uid) {
+      if (!STATE.isAdmin) return;
+      const target = STATE.users[uid];
+      if (!target) return;
+      const nextBan = !target.banned;
+      if (db) {
+        await updateDoc(doc(db, "users", uid), { banned: nextBan });
+      } else {
+        target.banned = nextBan;
+        saveLocalData();
+        renderAdminUserList();
+        renderUsersList();
+      }
+    };
+
+    // 렌더링 함수들
+    function renderAll() {
+      renderHeaderUser();
+      renderNotices();
+      renderPosts();
+      renderLikeRanking();
+      renderPotatoRanking();
+    }
+
+    function renderHeaderUser() {
+      const badge = document.getElementById("currentUserBadge");
+      if (!STATE.currentUser) {
+        badge.innerHTML = `<span class="text-sm text-gray-500">입장 대기 중...</span>`;
+        return;
+      }
+      const u = STATE.currentUser;
+      badge.innerHTML = `
+        <img src="${u.avatar}" class="w-8 h-8 rounded-full object-cover border border-amber-300" />
+        <span class="font-bold text-gray-800 text-sm">${escapeHtml(u.grade)} ${escapeHtml(u.nickname)}</span>
+      `;
+      document.getElementById("myPotatoCount").textContent = (u.clicks || 0).toLocaleString();
+    }
+
+    function renderNotices() {
+      const box = document.getElementById("noticeBannerList");
+      if (!STATE.notices.length) {
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML = STATE.notices.map((n) => `
+        <div class="flex items-center justify-between bg-amber-50 border border-amber-300 text-amber-900 px-4 py-2.5 rounded-xl text-sm">
+          <div><span class="font-extrabold mr-2">📢 공지</span>${escapeHtml(n.text)}</div>
+          ${STATE.isAdmin ? `<button onclick="deleteNotice('${n.id}')" class="text-xs text-red-600 font-bold ml-3">삭제</button>` : ""}
         </div>
-        <h1 class="text-xl sm:text-2xl font-title text-goguma-800 leading-snug">
-          환영합니다 닉네임 예(-학년 -닉네임 이름x
-        </h1>
-        <p class="text-xs sm:text-sm text-slate-500 mt-1.5">
-          실명 대신 학년과 멋진 별명을 선택해서 입장해 주세요!
-        </p>
-      </div>
+      `).join("");
+    }
 
-      <form id="welcome-form" class="space-y-5">
-        <!-- 프로필 사진 선택 -->
-        <div class="flex flex-col items-center">
-          <div class="relative group">
-            <img id="welcome-avatar-preview" src="https://placehold.co/120x120/be3177/ffffff?text=🍠" alt="프로필 미리보기"
-                 class="w-20 h-20 rounded-full object-cover border-4 border-goguma-200 shadow-md bg-goguma-50" />
-            <label for="welcome-avatar-input"
-                   class="absolute -bottom-1 -right-1 w-8 h-8 rounded-full bg-goguma-600 hover:bg-goguma-700 text-white flex items-center justify-center cursor-pointer shadow transition">
-              <i class="fa-solid fa-camera text-xs"></i>
-            </label>
-            <input type="file" id="welcome-avatar-input" accept="image/*" class="hidden" />
+    function renderPosts() {
+      const list = document.getElementById("postList");
+      if (!STATE.posts.length) {
+        list.innerHTML = `<div class="bg-white rounded-2xl p-8 text-center text-gray-400 border">아직 작성된 게시글이 없습니다. 첫 글을 남겨보세요!</div>`;
+        return;
+      }
+
+      const myId = STATE.currentUser ? STATE.currentUser.id : "";
+      list.innerHTML = STATE.posts.map((post) => {
+        const liked = Array.isArray(post.likedBy) && post.likedBy.includes(myId);
+        const comments = Array.isArray(post.comments) ? post.comments : [];
+        const colorBar = STATE.isAdmin ? `
+          <div class="flex items-center gap-1.5 mt-3 pt-2 border-t border-black/10">
+            <span class="text-xs font-bold text-gray-600">배경색:</span>
+            ${POST_COLORS.map((c) => `
+              <button onclick="adminChangePostColor('${post.id}', '${c.bg}', '${c.border}')"
+                title="${c.name}"
+                style="background:${c.bg}; border-color:${c.border}"
+                class="w-5 h-5 rounded-full border-2 shadow-sm"></button>
+            `).join("")}
+            <button onclick="adminDeletePost('${post.id}')" class="ml-auto text-xs bg-red-500 text-white px-2.5 py-1 rounded-lg font-bold">게시물 삭제</button>
           </div>
-          <span class="text-xs text-slate-400 mt-1.5">프로필 사진 등록 (선택)</span>
-        </div>
+        ` : "";
 
-        <!-- 학년 클릭 선택 -->
-        <div>
-          <label class="block text-sm font-bold text-slate-700 mb-2">
-            1. 학년 선택 <span class="text-goguma-600 text-xs font-normal">(클릭해서 선택하세요)</span>
-          </label>
-          <div id="welcome-grade-grid" class="grid grid-cols-3 gap-2">
-            <button type="button" data-grade="1학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">1학년</button>
-            <button type="button" data-grade="2학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">2학년</button>
-            <button type="button" data-grade="3학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">3학년</button>
-            <button type="button" data-grade="4학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">4학년</button>
-            <button type="button" data-grade="5학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">5학년</button>
-            <button type="button" data-grade="6학년" class="grade-btn py-2.5 px-3 rounded-xl border-2 border-slate-200 text-sm font-bold text-slate-600 hover:border-goguma-400 transition">6학년</button>
-          </div>
-          <div class="mt-2">
-            <button type="button" data-grade="졸업생/기타" class="grade-btn w-full py-2 px-3 rounded-xl border-2 border-slate-200 text-xs font-bold text-slate-500 hover:border-goguma-400 transition">졸업생 / 기타</button>
-          </div>
-        </div>
-
-        <!-- 닉네임 입력 -->
-        <div>
-          <label for="welcome-nickname-input" class="block text-sm font-bold text-slate-700 mb-1.5">
-            2. 닉네임 입력 <span class="text-rose-500 text-xs font-normal">(실명 사용 금지)</span>
-          </label>
-          <input type="text" id="welcome-nickname-input" maxlength="12" required
-                 placeholder="예: 군고구마, 눕방장인"
-                 class="w-full px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-goguma-500 focus:outline-none text-sm font-medium" />
-          <div class="mt-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between">
-            <span>완성될 이름 미리보기:</span>
-            <strong id="welcome-preview-name" class="text-goguma-700 text-sm">학년을 선택하세요</strong>
-          </div>
-        </div>
-
-        <button type="submit"
-                class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-goguma-600 to-goguma-500 hover:from-goguma-700 hover:to-goguma-600 text-white font-title text-lg shadow-lg shadow-goguma-500/30 transition transform active:scale-98">
-          고실 커뮤니티 입장하기 🚀
-        </button>
-      </form>
-    </div>
-  </div>
-
-  <!-- 2. 상단 네비게이션 바 -->
-  <header class="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-goguma-100 shadow-sm">
-    <div class="max-w-6xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
-      <!-- 로고 & 탭 전환 -->
-      <div class="flex items-center gap-2 sm:gap-4">
-        <div class="flex items-center gap-2 cursor-pointer" onclick="switchTab('board')">
-          <span class="text-2xl sm:text-3xl">🍠</span>
-          <span class="font-title text-xl sm:text-2xl bg-gradient-to-r from-goguma-700 to-amber-500 bg-clip-text text-transparent">
-            고실 놀이터
-          </span>
-        </div>
-
-        <!-- 게시판 / 고구마 클리커 이동 탭 -->
-        <nav class="flex items-center bg-slate-100 p-1 rounded-2xl">
-          <button id="tab-btn-board" onclick="switchTab('board')"
-                  class="px-3 sm:px-4 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-white text-goguma-700 shadow-sm">
-            <i class="fa-solid fa-clipboard-list"></i>
-            <span>고실 게시판</span>
-          </button>
-          <button id="tab-btn-game" onclick="switchTab('game')"
-                  class="px-3 sm:px-4 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 text-slate-600 hover:text-goguma-700">
-            <i class="fa-solid fa-gamepad"></i>
-            <span>고구마 클리커</span>
-          </button>
-        </nav>
-      </div>
-
-      <!-- 우측 액션 버튼 (접속자 명단, 내 프로필, 관리자) -->
-      <div class="flex items-center gap-1.5 sm:gap-2 ml-auto">
-        <!-- 접속자 명단 버튼 -->
-        <button onclick="openVisitorsModal()"
-                class="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold flex items-center gap-1.5 transition">
-          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-          <span>접속자</span>
-          <span id="header-online-count" class="bg-emerald-600 text-white px-1.5 py-0.2 rounded-full text-[11px]">0</span>
-        </button>
-
-        <!-- 내 프로필 버튼 -->
-        <button onclick="openProfileModal()"
-                class="flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-full bg-goguma-50 hover:bg-goguma-100 border border-goguma-200 transition">
-          <img id="header-user-avatar" src="https://placehold.co/60x60/be3177/ffffff?text=🍠" alt="내 프로필"
-               class="w-6 h-6 sm:w-7 sm:h-7 rounded-full object-cover border border-goguma-300" />
-          <span id="header-user-name" class="text-xs font-bold text-goguma-900 max-w-[95px] sm:max-w-[140px] truncate">게스트</span>
-          <i class="fa-solid fa-gear text-[11px] text-goguma-500"></i>
-        </button>
-
-        <!-- 관리자 버튼 -->
-        <button id="header-admin-btn" onclick="openAdminModal()"
-                class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-amber-300 text-xs font-bold flex items-center gap-1 transition shadow-sm">
-          <i class="fa-solid fa-crown"></i>
-          <span class="hidden sm:inline">관리자</span>
-        </button>
-      </div>
-    </div>
-  </header>
-
-  <!-- 3. 메인 컨텐츠 영역 -->
-  <main class="max-w-6xl mx-auto px-3 sm:px-6 py-5 sm:py-7">
-
-    <!-- ==================== [뷰 1] 고실 게시판 ==================== -->
-    <section id="view-board" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-
-      <!-- 왼쪽 메인 게시판 컬럼 (8칸) -->
-      <div class="lg:col-span-8 space-y-5">
-
-        <!-- 게시판 타이틀 배너 -->
-        <div class="bg-gradient-to-r from-goguma-600 via-goguma-500 to-amber-500 rounded-3xl p-5 sm:p-6 text-white shadow-lg flex items-center justify-between">
-          <div>
-            <div class="inline-flex items-center gap-1.5 bg-white/20 px-3 py-1 rounded-full text-xs font-bold mb-2">
-              <i class="fa-solid fa-bullhorn"></i> 누구나 자유롭게 소통하는 공간
-            </div>
-            <h1 class="text-2xl sm:text-3xl font-title tracking-wide">고실 게시판</h1>
-            <p class="text-xs sm:text-sm text-goguma-100 mt-1">재미있는 이야기를 올리고 하트❤️와 댓글💬로 응원해 주세요!</p>
-          </div>
-          <div class="text-5xl sm:text-6xl select-none">📝</div>
-        </div>
-
-        <!-- 관리자 공지사항 영역 -->
-        <div id="notice-section" class="bg-amber-50/90 border-2 border-amber-300 rounded-3xl p-4 sm:p-5 shadow-sm">
-          <div class="flex items-center justify-between mb-3">
-            <h2 class="font-title text-lg text-amber-800 flex items-center gap-2">
-              <span class="bg-amber-400 text-amber-950 text-xs font-sans font-extrabold px-2.5 py-0.5 rounded-full">공지</span>
-              관리자 공지사항
-            </h2>
-            <!-- 관리자 로그인 시에만 보이는 공지 작성 토글 버튼 -->
-            <button id="toggle-notice-form-btn" onclick="toggleNoticeForm()"
-                    class="hidden px-3 py-1 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold transition">
-              + 공지 쓰기
-            </button>
-          </div>
-
-          <!-- 관리자 전용 공지 작성 폼 -->
-          <form id="notice-form" class="hidden mb-4 bg-white p-3.5 rounded-2xl border border-amber-200 space-y-2.5">
-            <input type="text" id="notice-title-input" placeholder="공지 제목을 입력하세요" required
-                   class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm font-bold focus:outline-none focus:border-amber-500" />
-            <textarea id="notice-content-input" rows="2" placeholder="공지 내용을 입력하세요..." required
-                      class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-amber-500"></textarea>
-            <div class="flex justify-end gap-2">
-              <button type="button" onclick="toggleNoticeForm()" class="px-3 py-1.5 rounded-xl bg-slate-100 text-xs font-bold text-slate-600">취소</button>
-              <button type="submit" class="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold">공지 등록</button>
-            </div>
-          </form>
-
-          <!-- 공지 목록 -->
-          <div id="notice-list" class="space-y-2">
-            <p class="text-xs text-amber-700/70 py-2 text-center">등록된 공지사항이 없습니다.</p>
-          </div>
-        </div>
-
-        <!-- 새 게시물 작성 카드 (누구나 작성 가능) -->
-        <div class="bg-white rounded-3xl p-4 sm:p-5 shadow-md border border-goguma-100">
-          <div class="flex items-center gap-2.5 mb-3">
-            <img id="composer-avatar" src="https://placehold.co/60x60/be3177/ffffff?text=🍠" alt="작성자"
-                 class="w-9 h-9 rounded-full object-cover border border-goguma-200" />
-            <div>
-              <p id="composer-name" class="text-sm font-bold text-slate-800">닉네임</p>
-              <p class="text-[11px] text-slate-400">오늘 어떤 일이 있었나요? 누구나 글을 남길 수 있어요!</p>
-            </div>
-          </div>
-
-          <form id="post-form" class="space-y-3">
-            <input type="text" id="post-title-input" maxlength="50" required
-                   placeholder="제목을 입력하세요"
-                   class="w-full px-4 py-2.5 rounded-2xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-goguma-400 focus:outline-none text-sm font-bold" />
-            <textarea id="post-content-input" rows="3" maxlength="600" required
-                      placeholder="내용을 자유롭게 작성해 주세요..."
-                      class="w-full px-4 py-2.5 rounded-2xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-goguma-400 focus:outline-none text-sm resize-none"></textarea>
-
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <!-- 간단한 기분/태그 선택 -->
-              <div class="flex items-center gap-1.5 text-xs">
-                <span class="text-slate-400 font-medium">기분:</span>
-                <select id="post-mood-select" class="bg-goguma-50 text-goguma-800 font-bold px-2.5 py-1.5 rounded-xl border border-goguma-200 focus:outline-none">
-                  <option value="🍠 고구마">🍠 고구마</option>
-                  <option value="😊 행복함">😊 행복함</option>
-                  <option value="😂 웃김">😂 웃김</option>
-                  <option value="🔥 열정">🔥 열정</option>
-                  <option value="💤 졸림">💤 졸림</option>
-                  <option value="📢 질문">📢 질문</option>
-                </select>
+        return `
+          <article style="background-color:${post.bgColor || '#ffffff'}; border-color:${post.borderColor || '#e5e7eb'}"
+            class="rounded-2xl p-5 border shadow-sm transition">
+            <div class="flex items-center justify-between mb-2">
+              <div class="flex items-center gap-2.5">
+                <img src="${post.authorAvatar || getDefaultAvatar(post.authorNickname)}" class="w-9 h-9 rounded-full object-cover border" />
+                <div>
+                  <div class="font-bold text-sm text-gray-900">${escapeHtml(post.authorGrade)} ${escapeHtml(post.authorNickname)}</div>
+                  <div class="text-xs text-gray-400">${formatTime(post.createdAt)}</div>
+                </div>
               </div>
-
-              <button type="submit"
-                      class="px-5 py-2.5 rounded-2xl bg-goguma-600 hover:bg-goguma-700 text-white text-sm font-bold shadow-md shadow-goguma-500/20 transition flex items-center gap-1.5">
-                <i class="fa-solid fa-paper-plane"></i>
-                <span>게시하기</span>
+              <button onclick="toggleLike('${post.id}')"
+                class="flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-sm font-bold transition ${liked ? "bg-rose-50 border-rose-300 text-rose-600" : "bg-white/80 border-gray-200 text-gray-600 hover:bg-rose-50"}">
+                <span>${liked ? "❤️" : "🤍"}</span>
+                <span>${post.likes || 0}</span>
               </button>
             </div>
-          </form>
-        </div>
+            <h3 class="font-extrabold text-lg text-gray-900 mb-1">${escapeHtml(post.title)}</h3>
+            <p class="text-gray-700 text-sm whitespace-pre-wrap leading-relaxed">${escapeHtml(post.content)}</p>
 
-        <!-- 게시물 목록 -->
-        <div class="space-y-4">
-          <div class="flex items-center justify-between px-1">
-            <h3 class="font-title text-lg text-slate-700 flex items-center gap-2">
-              <span>전체 게시글</span>
-              <span id="post-total-count" class="text-xs font-sans bg-goguma-100 text-goguma-700 px-2.5 py-0.5 rounded-full font-bold">0</span>
-            </h3>
-            <span id="admin-badge-indicator" class="hidden text-xs font-bold bg-slate-800 text-amber-300 px-3 py-1 rounded-full">
-              👑 관리자 모드 활성 (삭제·색변경 가능)
+            ${colorBar}
+
+            <!-- 댓글 영역 -->
+            <div class="mt-4 pt-3 border-t border-black/10 space-y-2">
+              ${comments.map((c) => `
+                <div class="flex items-start gap-2 text-xs bg-black/5 rounded-xl px-3 py-2">
+                  <span class="font-bold text-gray-800 shrink-0">${escapeHtml(c.authorName)}:</span>
+                  <span class="text-gray-700 break-all">${escapeHtml(c.text)}</span>
+                </div>
+              `).join("")}
+              <div class="flex gap-2 pt-1">
+                <input id="commentInput_${post.id}" type="text" placeholder="댓글을 입력하세요..."
+                  onkeydown="if(event.key==='Enter') addComment('${post.id}')"
+                  class="flex-1 text-xs px-3 py-2 rounded-xl border border-gray-300 bg-white focus:outline-none focus:border-amber-500" />
+                <button onclick="addComment('${post.id}')" class="px-3 py-2 rounded-xl bg-gray-800 text-white text-xs font-bold hover:bg-black">등록</button>
+              </div>
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    // 역대 좋아요 랭킹 1~10위
+    function renderLikeRanking() {
+      const box = document.getElementById("likeRankingList");
+      const sorted = [...STATE.posts]
+        .sort((a, b) => (b.likes || 0) - (a.likes || 0))
+        .slice(0, 10);
+
+      if (!sorted.length) {
+        box.innerHTML = `<p class="text-xs text-gray-400">아직 집계된 게시물이 없습니다.</p>`;
+        return;
+      }
+
+      box.innerHTML = sorted.map((p, idx) => {
+        const medal = idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `${idx + 1}위`;
+        return `
+          <div class="flex items-center justify-between py-2 border-b last:border-b-0 text-sm">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-extrabold w-8 shrink-0 text-amber-600">${medal}</span>
+              <div class="truncate">
+                <div class="font-bold text-gray-800 truncate">${escapeHtml(p.title)}</div>
+                <div class="text-xs text-gray-400">${escapeHtml(p.authorGrade)} ${escapeHtml(p.authorNickname)}</div>
+              </div>
+            </div>
+            <span class="text-xs font-extrabold text-rose-600 bg-rose-50 px-2 py-1 rounded-full shrink-0">❤️ ${p.likes || 0}</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // 고구마 클리커 랭킹 1~10위
+    function renderPotatoRanking() {
+      const box = document.getElementById("potatoRankingList");
+      const list = Object.values(STATE.users)
+        .filter((u) => !u.banned)
+        .sort((a, b) => (b.clicks || 0) - (a.clicks || 0))
+        .slice(0, 10);
+
+      if (!list.length) {
+        box.innerHTML = `<p class="text-xs text-gray-400">아직 랭킹 기록이 없습니다.</p>`;
+        return;
+      }
+
+      box.innerHTML = list.map((u, idx) => {
+        const medal = idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `${idx + 1}위`;
+        return `
+          <div class="flex items-center justify-between py-2 border-b last:border-b-0 text-sm">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-extrabold w-8 shrink-0 text-amber-600">${medal}</span>
+              <img src="${u.avatar || getDefaultAvatar(u.nickname)}" class="w-6 h-6 rounded-full object-cover" />
+              <span class="font-bold text-gray-800 truncate">${escapeHtml(u.grade)} ${escapeHtml(u.nickname)}</span>
+            </div>
+            <span class="text-xs font-extrabold text-amber-700 bg-amber-100 px-2.5 py-1 rounded-full shrink-0">🍠 ${(u.clicks || 0).toLocaleString()}회</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // 전체 방문자 및 온라인 상태 표시
+    function renderUsersList() {
+      const box = document.getElementById("usersModalList");
+      const allUsers = Object.values(STATE.users);
+      const now = Date.now();
+
+      if (!allUsers.length) {
+        box.innerHTML = `<p class="text-sm text-gray-400 text-center py-4">기록된 방문자가 없습니다.</p>`;
+        return;
+      }
+
+      box.innerHTML = allUsers.map((u) => {
+        const isOnline = u.online && (now - (u.lastSeen || 0) < 60000);
+        return `
+          <div class="flex items-center justify-between py-2.5 border-b last:border-b-0">
+            <div class="flex items-center gap-2.5">
+              <img src="${u.avatar || getDefaultAvatar(u.nickname)}" class="w-8 h-8 rounded-full object-cover border" />
+              <div>
+                <div class="font-bold text-sm text-gray-800">${escapeHtml(u.grade)} ${escapeHtml(u.nickname)}</div>
+                <div class="text-xs text-gray-400">고구마 ${(u.clicks || 0).toLocaleString()}회</div>
+              </div>
+            </div>
+            <span class="text-xs font-bold px-2.5 py-1 rounded-full ${isOnline ? "bg-emerald-100 text-emerald-700" : "bg-gray-100 text-gray-500"}">
+              ${isOnline ? "● 온라인" : "○ 오프라인"}
             </span>
           </div>
+        `;
+      }).join("");
+    }
 
-          <div id="posts-container" class="space-y-4">
-            <!-- JS로 게시글 카드 렌더링 -->
-          </div>
+    // 관리자: 접속자 관리 목록
+    function renderAdminUserList() {
+      const box = document.getElementById("adminUsersManageList");
+      const allUsers = Object.values(STATE.users);
+      box.innerHTML = allUsers.map((u) => `
+        <div class="flex items-center justify-between py-2 border-b text-xs">
+          <span class="font-bold">${escapeHtml(u.grade)} ${escapeHtml(u.nickname)}</span>
+          <button onclick="toggleBanUser('${u.id}')"
+            class="px-2.5 py-1 rounded font-bold ${u.banned ? "bg-emerald-600 text-white" : "bg-red-500 text-white"}">
+            ${u.banned ? "차단 해제" : "접속 차단"}
+          </button>
         </div>
-      </div>
+      `).join("");
+    }
 
-      <!-- 오른쪽 사이드바: 역대 좋아요 랭킹 1위 ~ 10위 (4칸) -->
-      <aside class="lg:col-span-4 space-y-5 lg:sticky lg:top-20">
-        <div class="bg-white rounded-3xl p-5 shadow-md border-2 border-rose-100">
-          <div class="flex items-center justify-between mb-4">
-            <div>
-              <span class="text-[11px] font-extrabold text-rose-500 uppercase tracking-wider">HALL OF FAME</span>
-              <h2 class="font-title text-xl text-slate-800 flex items-center gap-1.5">
-                <span>❤️ 역대 좋아요 랭킹</span>
-              </h2>
-            </div>
-            <span class="text-xs bg-rose-50 text-rose-600 font-bold px-2.5 py-1 rounded-full border border-rose-200">
-              1위 ~ 10위
-            </span>
-          </div>
+    window.addEventListener("DOMContentLoaded", initApp);
+  </script>
+</head>
+<body class="bg-stone-100 min-h-screen text-gray-800">
 
-          <p class="text-xs text-slate-400 mb-3">게시글에서 받은 누적 하트(❤️) 합계 순위입니다.</p>
-
-          <div id="like-ranking-list" class="space-y-2">
-            <!-- JS로 1~10위 랭킹 렌더링 -->
-          </div>
-        </div>
-
-        <!-- 게임 바로가기 미니 배너 -->
-        <div onclick="switchTab('game')"
-             class="cursor-pointer bg-gradient-to-br from-amber-400 via-orange-400 to-goguma-500 rounded-3xl p-5 text-white shadow-md hover:shadow-lg transition transform hover:-translate-y-0.5">
-          <div class="flex items-center justify-between">
-            <div>
-              <span class="bg-white/25 text-xs font-bold px-2.5 py-0.5 rounded-full">미니게임</span>
-              <h3 class="font-title text-xl mt-1.5">고구마 클리커 하러가기!</h3>
-              <p class="text-xs text-amber-50 mt-1">집에 누워있는 고구마를 클릭하고 1위에 도전하세요 🍠</p>
-            </div>
-            <span class="text-4xl">🛋️</span>
-          </div>
-        </div>
-      </aside>
-    </section>
-
-    <!-- ==================== [뷰 2] 고구마 클리커 게임 ==================== -->
-    <section id="view-game" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-
-      <!-- 게임 메인 캔버스/인터랙티브 방 (8칸) -->
-      <div class="lg:col-span-8 space-y-4">
-
-        <!-- 상단 클릭 횟수 전광판 -->
-        <div class="bg-white rounded-3xl p-4 sm:p-5 shadow-md border-2 border-amber-200 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <span class="text-xs font-bold text-amber-600 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200">
-              나의 고구마 클릭 횟수
-            </span>
-            <div class="flex items-baseline gap-2 mt-1">
-              <span id="game-my-clicks" class="font-title text-4xl sm:text-5xl text-goguma-700">0</span>
-              <span class="font-title text-lg text-amber-600">번 클릭!</span>
-            </div>
-          </div>
-
-          <div class="flex items-center gap-3">
-            <div class="text-right">
-              <p class="text-xs text-slate-400">현재 내 순위</p>
-              <p id="game-my-rank" class="font-title text-2xl text-slate-800">- 위</p>
-            </div>
-            <div class="w-12 h-12 rounded-2xl bg-amber-100 flex items-center justify-center text-2xl">
-              🏆
-            </div>
-          </div>
-        </div>
-
-        <!-- 집에 누워있는 고구마 배경 & 클릭 스테이지 -->
-        <div id="goguma-house-stage"
-             class="relative w-full h-[390px] sm:h-[450px] rounded-3xl overflow-hidden shadow-xl border-4 border-amber-300 select-none cursor-pointer group"
-             style="background: linear-gradient(180deg, #fde68a 0%, #fef3c7 58%, #d97706 58%, #b45309 100%);">
-
-          <!-- 벽지 패턴 -->
-          <div class="absolute inset-x-0 top-0 h-[58%] opacity-25 pointer-events-none"
-               style="background-image: radial-gradient(#d97706 1.5px, transparent 1.5px); background-size: 24px 24px;"></div>
-
-          <!-- 창문 (따뜻한 햇살과 바깥 풍경) -->
-          <div class="absolute top-6 left-6 sm:left-10 w-28 sm:w-36 h-28 sm:h-32 bg-sky-200 rounded-2xl border-4 border-amber-800 shadow-inner overflow-hidden pointer-events-none">
-            <!-- 구름과 해 -->
-            <div class="w-7 h-7 rounded-full bg-yellow-300 absolute top-3 right-3 shadow"></div>
-            <div class="w-12 h-4 bg-white rounded-full absolute top-7 left-3 opacity-90"></div>
-            <div class="w-8 h-3 bg-white rounded-full absolute top-5 left-6 opacity-90"></div>
-            <!-- 언덕 -->
-            <div class="absolute bottom-0 inset-x-0 h-7 bg-emerald-400 rounded-t-full"></div>
-            <!-- 창틀 십자가 -->
-            <div class="absolute inset-y-0 left-1/2 w-1.5 bg-amber-800 -translate-x-1/2"></div>
-            <div class="absolute inset-x-0 top-1/2 h-1.5 bg-amber-800 -translate-y-1/2"></div>
-          </div>
-
-          <!-- 벽걸이 액자 & 시계 -->
-          <div class="absolute top-7 right-7 sm:right-12 flex items-center gap-3 pointer-events-none">
-            <div class="bg-white px-3 py-2 rounded-xl border-4 border-amber-700 shadow text-center">
-              <div class="text-lg">🍠💤</div>
-              <div class="text-[10px] font-bold text-amber-900">집이 최고야</div>
-            </div>
-            <div class="w-14 h-14 rounded-full bg-white border-4 border-amber-800 shadow flex items-center justify-center relative">
-              <div class="w-1 h-4 bg-slate-800 rounded-full origin-bottom -translate-y-1.5 rotate-12"></div>
-              <div class="w-1 h-3 bg-rose-500 rounded-full origin-bottom -translate-y-1 rotate-90"></div>
-              <div class="w-2 h-2 rounded-full bg-amber-800 absolute"></div>
-            </div>
-          </div>
-
-          <!-- 바닥 러그 (카펫) -->
-          <div class="absolute bottom-5 left-1/2 -translate-x-1/2 w-[88%] max-w-lg h-28 bg-rose-200/90 border-4 border-dashed border-rose-400 rounded-[50%] shadow-inner pointer-events-none"></div>
-
-          <!-- 푹신한 소파 / 침대 (고구마가 누워있는 곳) -->
-          <div class="absolute bottom-12 left-1/2 -translate-x-1/2 w-[310px] sm:w-[400px] h-40 pointer-events-none">
-            <!-- 소파 등받이 -->
-            <div class="w-full h-24 bg-goguma-300 rounded-t-3xl border-4 border-goguma-700 shadow-md"></div>
-            <!-- 소파 쿠션 좌석 -->
-            <div class="w-[106%] -left-[3%] relative -mt-4 h-16 bg-goguma-200 rounded-2xl border-4 border-goguma-700 shadow-lg"></div>
-            <!-- 푹신한 베개 -->
-            <div class="absolute top-9 left-5 w-20 h-12 bg-white rounded-2xl border-2 border-slate-300 -rotate-12 shadow"></div>
-          </div>
-
-          <!-- ★ 클릭 가능한 누워있는 고구마 캐릭터 (SVG) ★ -->
-          <div id="lying-goguma-wrapper"
-               class="absolute bottom-20 left-1/2 -translate-x-1/2 w-[250px] sm:w-[300px] h-[150px] flex items-center justify-center z-10">
-            <div id="lying-goguma-actor" class="goguma-idle w-full h-full flex items-center justify-center relative">
-              <!-- Zzz 수면 애니메이션 -->
-              <span class="zzz-1 absolute -top-2 left-10 font-title text-goguma-700 text-lg">Z</span>
-              <span class="zzz-2 absolute -top-5 left-14 font-title text-goguma-600 text-xl">z</span>
-              <span class="zzz-3 absolute -top-8 left-18 font-title text-goguma-500 text-2xl">Z</span>
-
-              <!-- 누워있는 귀여운 고구마 SVG -->
-              <svg viewBox="0 0 320 170" class="w-full h-full drop-shadow-xl overflow-visible">
-                <!-- 고구마 몸통 (옆으로 편안히 누운 형태) -->
-                <path d="M42,95 C32,62 72,36 145,40 C215,44 282,58 286,95 C290,132 225,146 148,144 C75,142 52,128 42,95 Z"
-                      fill="#9e235e" stroke="#581133" stroke-width="5" />
-                <!-- 고구마 배 쪽 밝은 하이라이트 -->
-                <path d="M68,85 C95,62 185,60 248,78 C215,54 115,52 68,85 Z"
-                      fill="#be3177" opacity="0.65" />
-                <!-- 고구마 껍질 점무늬 -->
-                <circle cx="215" cy="75" r="3" fill="#581133" opacity="0.5" />
-                <circle cx="240" cy="96" r="2.5" fill="#581133" opacity="0.5" />
-                <circle cx="195" cy="118" r="3" fill="#581133" opacity="0.5" />
-
-                <!-- 왼쪽 팔 (머리 괴고 누운 포즈) -->
-                <path d="M92,65 C75,45 62,55 75,78" fill="none" stroke="#581133" stroke-width="6" stroke-linecap="round" />
-                <!-- 오른쪽 팔 (배 위에 얹은 손) -->
-                <path d="M155,95 C170,112 190,108 195,94" fill="none" stroke="#581133" stroke-width="6" stroke-linecap="round" />
-
-                <!-- 다리 (편안하게 뻗고 까딱이는 다리) -->
-                <path d="M278,86 L304,74" stroke="#581133" stroke-width="6" stroke-linecap="round" />
-                <path d="M278,106 L306,114" stroke="#581133" stroke-width="6" stroke-linecap="round" />
-
-                <!-- 귀여운 얼굴 (왼쪽 베개 쪽) -->
-                <!-- 감은 눈 (편안함) -->
-                <path d="M84,88 Q92,95 100,88" fill="none" stroke="#2d0a1b" stroke-width="3.5" stroke-linecap="round" />
-                <path d="M114,88 Q122,95 130,88" fill="none" stroke="#2d0a1b" stroke-width="3.5" stroke-linecap="round" />
-                <!-- 발그레 볼터치 -->
-                <ellipse cx="82" cy="99" rx="7" ry="4" fill="#fb7185" opacity="0.75" />
-                <ellipse cx="132" cy="99" rx="7" ry="4" fill="#fb7185" opacity="0.75" />
-                <!-- 행복한 입 -->
-                <path d="M101,102 Q107,111 113,102" fill="none" stroke="#2d0a1b" stroke-width="3.5" stroke-linecap="round" />
-
-                <!-- 포근한 노란 이불 (몸 절반 덮음) -->
-                <path d="M135,72 C175,68 225,70 256,78 L252,138 C210,145 165,144 132,138 Z"
-                      fill="#fde047" stroke="#ca8a04" stroke-width="4" />
-                <!-- 이불 줄무늬 장식 -->
-                <path d="M155,74 L152,138 M195,73 L193,140 M232,75 L230,138"
-                      stroke="#facc15" stroke-width="4" />
-              </svg>
-            </div>
-          </div>
-
-          <!-- 하단 안내 문구 -->
-          <div class="absolute bottom-2.5 inset-x-0 text-center pointer-events-none">
-            <span class="inline-block bg-slate-900/75 text-amber-200 text-xs sm:text-sm font-bold px-4 py-1.5 rounded-full backdrop-blur-sm">
-              👆 집에 누워있는 고구마를 마구 클릭하세요! (+1)
-            </span>
-          </div>
-
-          <!-- 클릭 시 떠오르는 +1 이펙트 레이어 -->
-          <div id="floating-effects-layer" class="absolute inset-0 pointer-events-none overflow-hidden z-20"></div>
-        </div>
-      </div>
-
-      <!-- 오른쪽 사이드바: 고구마 클릭 랭킹 1위 ~ 10위 (4칸) -->
-      <aside class="lg:col-span-4 space-y-5 lg:sticky lg:top-20">
-        <div class="bg-white rounded-3xl p-5 shadow-md border-2 border-amber-200">
-          <div class="flex items-center justify-between mb-4">
-            <div>
-              <span class="text-[11px] font-extrabold text-amber-600 uppercase tracking-wider">CLICKER RANKING</span>
-              <h2 class="font-title text-xl text-slate-800 flex items-center gap-1.5">
-                <span>🍠 고구마 클릭 랭킹</span>
-              </h2>
-            </div>
-            <span class="text-xs bg-amber-100 text-amber-800 font-bold px-2.5 py-1 rounded-full border border-amber-300">
-              1위 ~ 10위
-            </span>
-          </div>
-
-          <p class="text-xs text-slate-400 mb-3">고구마를 가장 많이 클릭한 상위 10명입니다!</p>
-
-          <div id="clicker-ranking-list" class="space-y-2">
-            <!-- JS로 1~10위 랭킹 렌더링 -->
-          </div>
-        </div>
-      </aside>
-    </section>
-
-  </main>
-
-  <!-- ==================== [모달 1] 내 프로필 & 닉네임 변경 (30일 제한) ==================== -->
-  <div id="profile-modal" class="hidden fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-    <div class="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 border-2 border-goguma-200 relative my-auto">
-      <button onclick="closeProfileModal()" class="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500">
-        <i class="fa-solid fa-xmark"></i>
-      </button>
-
-      <h2 class="font-title text-2xl text-goguma-800 mb-1">내 프로필 설정</h2>
-      <p class="text-xs text-slate-400 mb-5">프로필 사진은 언제든 바꿀 수 있고, 닉네임은 30일에 한 번 변경할 수 있어요.</p>
-
-      <!-- 프로필 사진 변경 영역 -->
-      <div class="flex flex-col items-center mb-6">
-        <div class="relative">
-          <img id="profile-modal-avatar" src="https://placehold.co/120x120/be3177/ffffff?text=🍠" alt="프로필 사진"
-               class="w-24 h-24 rounded-full object-cover border-4 border-goguma-300 shadow-md" />
-          <label for="profile-avatar-input"
-                 class="absolute bottom-0 right-0 w-9 h-9 rounded-full bg-goguma-600 hover:bg-goguma-700 text-white flex items-center justify-center cursor-pointer shadow-md transition">
-            <i class="fa-solid fa-camera text-sm"></i>
-          </label>
-          <input type="file" id="profile-avatar-input" accept="image/*" class="hidden" />
-        </div>
-        <span class="text-xs text-goguma-600 font-bold mt-2">카메라 아이콘을 눌러 사진 변경</span>
-      </div>
-
-      <!-- 현재 닉네임 및 30일 쿨타임 안내 -->
-      <div class="bg-slate-50 rounded-2xl p-4 border border-slate-200 mb-4">
-        <div class="flex items-center justify-between">
-          <span class="text-xs text-slate-500">현재 사용 중인 이름</span>
-          <span id="profile-cooldown-badge" class="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700">변경 가능</span>
-        </div>
-        <p id="profile-current-fullname" class="font-title text-xl text-slate-800 mt-1">3학년 고구마</p>
-        <p id="profile-cooldown-desc" class="text-xs text-slate-500 mt-1">닉네임 변경 후 30일 동안은 다시 바꿀 수 없습니다.</p>
-      </div>
-
-      <!-- 닉네임 변경 폼 -->
-      <form id="profile-rename-form" class="space-y-4">
-        <div>
-          <label class="block text-xs font-bold text-slate-700 mb-1.5">새 학년 선택 (클릭)</label>
-          <div id="profile-grade-grid" class="grid grid-cols-4 gap-1.5">
-            <button type="button" data-grade="1학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">1학년</button>
-            <button type="button" data-grade="2학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">2학년</button>
-            <button type="button" data-grade="3학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">3학년</button>
-            <button type="button" data-grade="4학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">4학년</button>
-            <button type="button" data-grade="5학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">5학년</button>
-            <button type="button" data-grade="6학년" class="p-grade-btn py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">6학년</button>
-            <button type="button" data-grade="졸업생/기타" class="p-grade-btn col-span-2 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600">졸업생/기타</button>
-          </div>
-        </div>
-
-        <div>
-          <label class="block text-xs font-bold text-slate-700 mb-1">새 닉네임 (실명 불가)</label>
-          <input type="text" id="profile-nickname-input" maxlength="12" placeholder="새 닉네임 입력"
-                 class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-medium focus:outline-none focus:border-goguma-500" />
-        </div>
-
-        <button type="submit" id="profile-rename-submit"
-                class="w-full py-3 rounded-2xl bg-goguma-600 hover:bg-goguma-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-sm transition">
-          닉네임 변경하기 (30일 쿨타임 적용)
-        </button>
-      </form>
-    </div>
-  </div>
-
-  <!-- ==================== [모달 2] 접속자 명단 & 온라인 표시 ==================== -->
-  <div id="visitors-modal" class="hidden fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 border-2 border-emerald-200 relative max-h-[85vh] flex flex-col">
-      <button onclick="closeVisitorsModal()" class="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500">
-        <i class="fa-solid fa-xmark"></i>
-      </button>
-
-      <div class="mb-4">
-        <h2 class="font-title text-2xl text-slate-800 flex items-center gap-2">
-          <span>👥 웹사이트 접속자 명단</span>
-        </h2>
-        <p class="text-xs text-slate-500 mt-1">
-          이 사이트에 방문한 모든 사람들의 이름과 현재 <span class="text-emerald-600 font-bold">● 온라인</span> 상태입니다.
+  <!-- 1. 입장 환영 화면 (접속 시 무조건 최우선 표시) -->
+  <div id="welcomeOverlay" class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-3xl max-w-md w-full p-7 shadow-2xl border-2 border-amber-300 space-y-5">
+      <div class="text-center space-y-1.5">
+        <div class="text-3xl">🍠✨</div>
+        <h1 class="text-xl font-extrabold text-gray-900">환영합니다</h1>
+        <p class="text-sm font-bold text-amber-600 bg-amber-50 py-1.5 px-3 rounded-xl inline-block">
+          닉네임 예(-학년 -닉네임 이름x
         </p>
-        <div class="flex items-center gap-3 mt-3 text-xs font-bold">
-          <span class="bg-emerald-50 text-emerald-700 border border-emerald-200 px-3 py-1 rounded-full">
-            현재 온라인: <strong id="modal-online-count">0</strong>명
-          </span>
-          <span class="bg-slate-100 text-slate-600 px-3 py-1 rounded-full">
-            누적 방문자: <strong id="modal-total-visitors">0</strong>명
-          </span>
+      </div>
+
+      <!-- 학년 클릭 선택 -->
+      <div>
+        <label class="block text-xs font-extrabold text-gray-600 mb-2">1. 학년을 클릭해서 선택하세요</label>
+        <div class="grid grid-cols-3 gap-2">
+          <button type="button" onclick="selectWelcomeGrade('1학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">1학년</button>
+          <button type="button" onclick="selectWelcomeGrade('2학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">2학년</button>
+          <button type="button" onclick="selectWelcomeGrade('3학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">3학년</button>
+          <button type="button" onclick="selectWelcomeGrade('4학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">4학년</button>
+          <button type="button" onclick="selectWelcomeGrade('5학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">5학년</button>
+          <button type="button" onclick="selectWelcomeGrade('6학년', this)" class="grade-btn py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-bold hover:border-amber-400">6학년</button>
         </div>
       </div>
 
-      <div id="visitors-list-container" class="overflow-y-auto space-y-2.5 pr-1 flex-1">
-        <!-- JS로 접속자 명단 렌더링 -->
+      <!-- 닉네임 입력 -->
+      <div>
+        <label class="block text-xs font-extrabold text-gray-600 mb-1.5">2. 닉네임 입력 (실명 금지)</label>
+        <input id="welcomeNickname" type="text" maxlength="12" placeholder="예: 고구마왕 (이름X)"
+          onkeydown="if(event.key==='Enter') enterSite()"
+          class="w-full px-4 py-3 rounded-xl border border-gray-300 focus:outline-none focus:border-amber-500 font-bold" />
       </div>
+
+      <!-- 프로필 사진 선택 (선택사항) -->
+      <div>
+        <label class="block text-xs font-extrabold text-gray-600 mb-1.5">3. 프로필 사진 (선택)</label>
+        <div class="flex items-center gap-3">
+          <img id="welcomeAvatarPreview" class="hidden w-12 h-12 rounded-full object-cover border-2 border-amber-400" />
+          <input type="file" accept="image/*" onchange="handleWelcomeAvatar(this)"
+            class="text-xs text-gray-500 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-amber-100 file:text-amber-800 hover:file:bg-amber-200" />
+        </div>
+      </div>
+
+      <button type="button" onclick="enterSite()"
+        class="w-full py-3.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-base shadow-lg transition">
+        입장하기 →
+      </button>
     </div>
   </div>
 
-  <!-- ==================== [모달 3] 관리자 패널 (로그인 & 유저/게시물 관리) ==================== -->
-  <div id="admin-modal" class="hidden fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-    <div class="bg-white rounded-3xl shadow-2xl max-w-xl w-full p-6 border-2 border-slate-800 relative my-auto max-h-[90vh] flex flex-col">
-      <button onclick="closeAdminModal()" class="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500">
-        <i class="fa-solid fa-xmark"></i>
-      </button>
+  <!-- 메인 화면 -->
+  <div id="appMain" class="max-w-6xl mx-auto px-4 py-5 space-y-5 transition">
 
-      <!-- 관리자 인증 전 화면 -->
-      <div id="admin-login-view">
-        <div class="text-center mb-5">
-          <div class="w-14 h-14 rounded-2xl bg-slate-900 text-amber-400 text-2xl flex items-center justify-center mx-auto mb-3 shadow">
-            <i class="fa-solid fa-crown"></i>
-          </div>
-          <h2 class="font-title text-2xl text-slate-800">관리자 전용 인증</h2>
-          <p class="text-xs text-slate-500 mt-1">
-            관리자 비밀번호를 입력하면 공지 작성, 게시물 삭제·색변경, 접속자 관리가 가능합니다.
-          </p>
-        </div>
-
-        <form id="admin-login-form" class="space-y-3 max-w-xs mx-auto">
-          <input type="password" id="admin-pin-input" placeholder="관리자 비밀번호 입력" required
-                 class="w-full px-4 py-3 rounded-2xl border-2 border-slate-200 text-center font-bold tracking-widest focus:outline-none focus:border-slate-800" />
-          <button type="submit" class="w-full py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold text-sm transition">
-            관리자 권한 활성화
-          </button>
-        </form>
+    <!-- 상단 내비게이션 -->
+    <header class="bg-white rounded-2xl p-4 shadow-sm border flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span class="text-xl font-extrabold text-amber-600">🏫 고실 커뮤니티</span>
+        <span id="syncModeBadge" class="text-xs px-2.5 py-1 rounded-full bg-gray-100 text-gray-600 font-semibold">확인 중...</span>
       </div>
 
-      <!-- 관리자 인증 후 대시보드 -->
-      <div id="admin-dashboard-view" class="hidden flex-1 overflow-y-auto space-y-5 pr-1">
-        <div class="flex items-center justify-between bg-slate-900 text-white p-4 rounded-2xl">
-          <div>
-            <span class="text-xs text-amber-300 font-bold">👑 ADMIN ACTIVE</span>
-            <h3 class="font-title text-xl">관리자 제어판</h3>
+      <!-- 게시판 / 고구마 게임 탭 전환 -->
+      <div class="flex items-center gap-2">
+        <button id="tabBoardBtn" onclick="switchTab('board')" class="px-4 py-2 rounded-xl font-bold bg-amber-500 text-white shadow">📋 고실 게시판</button>
+        <button id="tabGameBtn" onclick="switchTab('game')" class="px-4 py-2 rounded-xl font-bold bg-gray-100 text-gray-700 hover:bg-gray-200">🍠 고구마 클리커</button>
+      </div>
+
+      <!-- 우측 메뉴: 내 프로필, 접속자 명단, 관리자 -->
+      <div class="flex items-center gap-2">
+        <button onclick="openProfileModal()" id="currentUserBadge"
+          class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 transition">
+        </button>
+        <button onclick="openUsersModal()" class="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-extrabold border border-emerald-200">
+          👥 접속자
+        </button>
+        <button onclick="openAdminModal()" class="px-3 py-2 rounded-xl bg-gray-800 hover:bg-black text-white text-xs font-extrabold">
+          🔒 관리자
+        </button>
+      </div>
+    </header>
+
+    <!-- 관리자 공지 배너 -->
+    <div id="noticeBannerList" class="space-y-2"></div>
+
+    <!-- [탭 1] 고실 게시판 + 역대 좋아요 랭킹 1~10위 -->
+    <section id="boardSection" class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <!-- 왼쪽 2칸: 글쓰기 + 게시글 목록 -->
+      <div class="lg:col-span-2 space-y-4">
+        <div class="bg-white rounded-2xl p-5 shadow-sm border space-y-3">
+          <h2 class="font-extrabold text-base text-gray-900">✍️ 새 글 쓰기</h2>
+          <input id="postTitleInput" type="text" placeholder="제목을 입력하세요"
+            class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm font-bold focus:outline-none focus:border-amber-500" />
+          <textarea id="postContentInput" rows="3" placeholder="친구들과 나누고 싶은 이야기를 자유롭게 적어보세요!"
+            class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:border-amber-500"></textarea>
+          <div class="flex justify-end">
+            <button onclick="createPost()" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-sm shadow">
+              게시하기
+            </button>
           </div>
-          <button onclick="logoutAdmin()" class="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-rose-300">
-            관리자 해제
-          </button>
+        </div>
+
+        <div id="postList" class="space-y-4"></div>
+      </div>
+
+      <!-- 오른쪽 1칸: 역대 좋아요 랭킹 1~10위 -->
+      <aside class="bg-white rounded-2xl p-5 shadow-sm border h-fit">
+        <h2 class="font-extrabold text-base text-gray-900 mb-3">🏆 역대 좋아요 랭킹 TOP 10</h2>
+        <div id="likeRankingList"></div>
+      </aside>
+    </section>
+
+    <!-- [탭 2] 고구마 클리커 게임 + 랭킹 1~10위 -->
+    <section id="gameSection" class="hidden grid-cols-1 lg:grid-cols-3 gap-5">
+      <!-- 왼쪽 2칸: 집에 누워있는 고구마 배경 클릭 게임 -->
+      <div class="lg:col-span-2 bg-white rounded-2xl p-5 shadow-sm border space-y-4">
+        <div class="flex items-center justify-between bg-amber-50 border border-amber-200 rounded-2xl px-5 py-3">
+          <span class="font-extrabold text-amber-900">내 고구마 클릭 횟수</span>
+          <span class="text-2xl font-black text-amber-600"><span id="myPotatoCount">0</span> 회</span>
+        </div>
+
+        <!-- 아늑한 집 방 안에 누워있는 고구마 SVG 일러스트 배경 -->
+        <div id="potatoRoom" onclick="clickSweetPotato()"
+          class="relative w-full h-96 rounded-3xl overflow-hidden cursor-pointer select-none border-4 border-amber-200 shadow-inner flex items-center justify-center"
+          style="background: linear-gradient(180deg, #fef3c7 0%, #fde68a 62%, #d97706 62%, #b45309 100%);">
+
+          <!-- 창문 & 달빛 -->
+          <div class="absolute top-6 left-8 w-24 h-24 bg-sky-900 rounded-xl border-4 border-amber-800 p-2 shadow">
+            <div class="w-5 h-5 rounded-full bg-yellow-200"></div>
+            <div class="mt-3 text-[10px] text-sky-200">집콕 중...</div>
+          </div>
+
+          <!-- 벽 액자 -->
+          <div class="absolute top-8 right-10 bg-white px-3 py-1.5 rounded-lg border-2 border-amber-700 text-xs font-extrabold text-amber-900 shadow">
+            🏠 고구마의 방
+          </div>
+
+          <!-- 바닥 러그 -->
+          <div class="absolute bottom-6 w-80 h-24 bg-rose-200/90 rounded-full border-4 border-rose-300"></div>
+
+          <!-- 누워있는 고구마 캐릭터 -->
+          <div id="sweetPotatoCharacter" class="relative z-10 mt-16 transition-transform duration-75 flex flex-col items-center">
+            <svg width="240" height="140" viewBox="0 0 240 140">
+              <!-- 베개 -->
+              <rect x="15" y="65" width="65" height="38" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="3"/>
+              <!-- 누워있는 고구마 몸통 -->
+              <ellipse cx="130" cy="82" rx="82" ry="36" fill="#9a3412" stroke="#7c2d12" stroke-width="4"/>
+              <ellipse cx="130" cy="78" rx="74" ry="28" fill="#b45309"/>
+              <!-- 이불 -->
+              <path d="M95 55 Q155 48 205 62 L205 106 Q150 112 95 104 Z" fill="#60a5fa" stroke="#2563eb" stroke-width="3"/>
+              <!-- 고구마 얼굴 (편안히 누운 표정) -->
+              <path d="M72 74 Q78 69 84 74" stroke="#fef3c7" stroke-width="3" fill="none" stroke-linecap="round"/>
+              <path d="M92 74 Q98 69 104 74" stroke="#fef3c7" stroke-width="3" fill="none" stroke-linecap="round"/>
+              <circle cx="88" cy="85" r="4" fill="#fda4af"/>
+              <text x="52" y="45" font-size="16" font-weight="bold" fill="#78350f">Zzz...</text>
+            </svg>
+            <span class="bg-black/70 text-white text-xs font-bold px-4 py-1.5 rounded-full">
+              누워있는 고구마를 마구 클릭하세요!
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 오른쪽 1칸: 고구마 클릭 랭킹 1~10위 -->
+      <aside class="bg-white rounded-2xl p-5 shadow-sm border h-fit">
+        <h2 class="font-extrabold text-base text-gray-900 mb-3">🍠 고구마 클릭 랭킹 TOP 10</h2>
+        <div id="potatoRankingList"></div>
+      </aside>
+    </section>
+  </div>
+
+  <!-- 프로필 수정 모달 (30일 닉네임 제한 + 사진 변경) -->
+  <div id="profileModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+    <div class="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl">
+      <div class="flex items-center justify-between">
+        <h3 class="font-extrabold text-lg">내 프로필 설정</h3>
+        <button onclick="closeProfileModal()" class="text-gray-400 hover:text-black font-bold">✕</button>
+      </div>
+
+      <div class="flex items-center gap-4">
+        <img id="profileModalAvatar" class="w-16 h-16 rounded-full object-cover border-2 border-amber-400" />
+        <div>
+          <label class="cursor-pointer inline-block px-3 py-2 rounded-xl bg-amber-100 text-amber-900 text-xs font-bold hover:bg-amber-200">
+            📷 프로필 사진 바꾸기
+            <input type="file" accept="image/*" onchange="handleProfilePhotoUpdate(this)" class="hidden" />
+          </label>
+        </div>
+      </div>
+
+      <p id="renameLockNotice" class="text-xs bg-gray-100 p-3 rounded-xl text-gray-700 font-semibold"></p>
+
+      <div class="grid grid-cols-3 gap-2">
+        <select id="profileGradeSelect" class="px-3 py-2.5 rounded-xl border text-sm font-bold">
+          <option value="1학년">1학년</option>
+          <option value="2학년">2학년</option>
+          <option value="3학년">3학년</option>
+          <option value="4학년">4학년</option>
+          <option value="5학년">5학년</option>
+          <option value="6학년">6학년</option>
+        </select>
+        <input id="profileNicknameInput" type="text" maxlength="12" class="col-span-2 px-3 py-2.5 rounded-xl border text-sm font-bold" />
+      </div>
+
+      <button onclick="saveProfileChanges()" class="w-full py-3 rounded-xl bg-amber-500 text-white font-extrabold">저장하기</button>
+    </div>
+  </div>
+
+  <!-- 접속자 명단 및 온라인 표시 모달 -->
+  <div id="usersModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+    <div class="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl">
+      <div class="flex items-center justify-between">
+        <h3 class="font-extrabold text-lg">👥 방문자 및 실시간 접속 상태</h3>
+        <button onclick="closeUsersModal()" class="text-gray-400 hover:text-black font-bold">✕</button>
+      </div>
+      <div id="usersModalList" class="max-h-80 overflow-y-auto divide-y"></div>
+    </div>
+  </div>
+
+  <!-- 관리자 전용 모달 -->
+  <div id="adminModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+    <div class="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl">
+      <div class="flex items-center justify-between">
+        <h3 class="font-extrabold text-lg">🔒 관리자 패널</h3>
+        <button onclick="closeAdminModal()" class="text-gray-400 hover:text-black font-bold">✕</button>
+      </div>
+
+      <!-- 로그인 전 -->
+      <div id="adminLoginBox" class="space-y-3">
+        <input id="adminPwInput" type="password" placeholder="관리자 비밀번호 입력"
+          onkeydown="if(event.key==='Enter') verifyAdmin()"
+          class="w-full px-4 py-2.5 rounded-xl border text-sm font-bold" />
+        <button onclick="verifyAdmin()" class="w-full py-2.5 rounded-xl bg-gray-900 text-white font-extrabold text-sm">관리자 인증</button>
+      </div>
+
+      <!-- 로그인 후 -->
+      <div id="adminPanelBox" class="hidden space-y-4 max-h-[70vh] overflow-y-auto">
+        <div class="bg-amber-50 p-3 rounded-xl text-xs text-amber-900 font-semibold">
+          ✅ 관리자 인증 완료: 게시글의 배경색 변경 및 삭제 버튼을 사용할 수 있습니다.
+        </div>
+
+        <!-- 공지 작성 -->
+        <div class="space-y-2">
+          <label class="text-xs font-extrabold text-gray-700">📢 전체 공지 등록</label>
+          <div class="flex gap-2">
+            <input id="noticeInput" type="text" placeholder="공지 내용을 입력하세요" class="flex-1 px-3 py-2 rounded-xl border text-xs" />
+            <button onclick="createAdminNotice()" class="px-3 py-2 rounded-xl bg-amber-500 text-white text-xs font-bold">등록</button>
+          </div>
         </div>
 
         <!-- 비밀번호 변경 -->
-        <div class="bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
-          <label class="block text-xs font-bold text-slate-700 mb-1.5">관리자 비밀번호 변경</label>
+        <div class="space-y-2">
+          <label class="text-xs font-extrabold text-gray-700">🔑 관리자 비밀번호 변경</label>
           <div class="flex gap-2">
-            <input type="text" id="admin-new-pin-input" placeholder="새 비밀번호 입력"
-                   class="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold" />
-            <button type="button" onclick="changeAdminPin()" class="px-4 py-2 rounded-xl bg-slate-800 text-white text-xs font-bold">
-              변경 저장
-            </button>
+            <input id="newAdminPwInput" type="password" placeholder="새 비밀번호 (4자리 이상)" class="flex-1 px-3 py-2 rounded-xl border text-xs" />
+            <button onclick="changeAdminPassword()" class="px-3 py-2 rounded-xl bg-gray-800 text-white text-xs font-bold">변경</button>
           </div>
         </div>
 
-        <!-- 하고 있는 사람들 관리 (유저 목록) -->
-        <div>
-          <h4 class="font-title text-lg text-slate-800 mb-2">하고 있는 사람들 관리 (접속자 제어)</h4>
-          <p class="text-xs text-slate-400 mb-3">이용 제한(차단), 닉네임 30일 쿨타임 초기화, 고구마 점수 초기화를 제어할 수 있습니다.</p>
-          <div id="admin-users-list" class="space-y-2 max-h-64 overflow-y-auto">
-            <!-- JS로 유저 관리 카드 렌더링 -->
-          </div>
+        <!-- 사용자 관리 -->
+        <div class="space-y-2">
+          <label class="text-xs font-extrabold text-gray-700">👤 접속자 관리 (차단/해제)</label>
+          <div id="adminUsersManageList" class="max-h-40 overflow-y-auto border rounded-xl p-2"></div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== Firebase & 애플리케이션 로직 ==================== -->
-  <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import {
-      getFirestore, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc,
-      onSnapshot, collection, serverTimestamp
-    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-
-    // ---------------------------------------------------------
-    // 1. 상태 관리 및 기본 설정
-    // ---------------------------------------------------------
-    const appId = typeof __app_id !== 'undefined' ? __app_id : 'gosil-community-app';
-    let db = null;
-    let auth = null;
-    let firebaseReady = false;
-
-    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-    const ONLINE_THRESHOLD_MS = 45 * 1000; // 45초 이내 활동 시 온라인 표시
-
-    // 로컬 세션 및 캐시 상태
-    const state = {
-      uid: null,
-      profile: null, // { uid, grade, nickname, fullName, avatar, clicks, lastNicknameChange, lastSeen, isBanned }
-      isAdmin: false,
-      adminPin: localStorage.getItem('gosil_admin_pin') || '1412',
-      users: [],
-      posts: [],
-      notices: [],
-      selectedWelcomeGrade: '',
-      welcomeAvatarDataUrl: 'https://placehold.co/120x120/be3177/ffffff?text=🍠',
-      selectedProfileGrade: ''
-    };
-// ... existing code ... -->
-        // 관리자 설정 문서 확인
-        const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'admin');
-        const configSnap = await getDoc(configRef);
-        if (configSnap.exists() && configSnap.data().pin) {
-          state.adminPin = configSnap.data().pin;
-          localStorage.setItem('gosil_admin_pin', state.adminPin);
-        }
-      } catch (e) {
-        console.error('loadOrPromptUserProfile error:', e);
-        openWelcomeModal();
-      }
-    }
-
-    // 실시간 Firestore 구독 (RULE 1 & RULE 2 준수: 단순 collection 쿼리 후 메모리 정렬)
-    function startRealtimeListeners() {
-      if (!firebaseReady) return;
-
-      // 0. 관리자 비밀번호 실시간 동기화
-      const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'admin');
-      onSnapshot(configRef, (snap) => {
-        if (snap.exists() && snap.data().pin) {
-          state.adminPin = snap.data().pin;
-          localStorage.setItem('gosil_admin_pin', state.adminPin);
-        }
-      }, (err) => console.error('Admin config listener error:', err));
-
-      // 1. 접속자(유저) 목록 실시간 구독
-      const usersCol = collection(db, 'artifacts', appId, 'public', 'data', 'users');
-// ... existing code ... -->
-    window.changeAdminPin = async function () {
-      if (!state.isAdmin) return;
-      const newPin = document.getElementById('admin-new-pin-input').value.trim();
-      if (newPin.length < 4) {
-        showToast('비밀번호는 4자리 이상으로 설정해 주세요.', 'warn');
-        return;
-      }
-      state.adminPin = newPin;
-      localStorage.setItem('gosil_admin_pin', newPin);
-      if (firebaseReady) {
-        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'config', 'admin'), { pin: newPin });
-      }
-      document.getElementById('admin-new-pin-input').value = '';
-      showToast('관리자 비밀번호가 변경 및 저장되었습니다. 다음 로그인부터 새 비밀번호가 적용됩니다.', 'success');
-    };
-// ... existing code ... -->
+</body>
+</html>
